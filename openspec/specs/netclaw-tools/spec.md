@@ -1,0 +1,177 @@
+# netclaw-tools Specification
+
+## Purpose
+
+Define Netclaw's first-party and integrated tool execution behavior, including
+authorization, approval, and filesystem tooling.
+
+## Requirements
+
+### Requirement: Policy-gated tool invocation
+
+The system SHALL check ACL grants and approval policy before every tool
+execution. Tool invocations SHALL be logged with audit records including tool
+name, invoking session, timestamp, allow/deny/approval result, and approval
+decision details when applicable. The `ToolAccessDecision` SHALL support three
+outcomes: `Allow`, `Deny(reason)`, and `RequiresApproval(context)`.
+
+When `RequiresApproval` is returned, the tool execution pipeline SHALL pause
+the individual tool task and emit a `ToolInteractionRequest` to session
+subscribers. The pipeline SHALL NOT block other tool calls in the same batch.
+
+#### Scenario: Granted tool executes successfully
+
+- **GIVEN** the session has an ACL grant for `web_search`
+- **AND** `web_search` is in Auto approval mode
+- **WHEN** the LLM requests a web search tool call
+- **THEN** the ACL check passes
+- **AND** the tool executes
+- **AND** an audit record is logged with tool name, session ID, timestamp, and
+  `allow` result
+
+#### Scenario: Ungrantable tool denied at invocation
+
+- **GIVEN** the session does not have an ACL grant for `shell`
+- **WHEN** the LLM requests a shell tool call
+- **THEN** the ACL check fails
+- **AND** the tool is not executed
+- **AND** a policy denial with reason code is returned to the LLM
+- **AND** an audit record is logged with tool name, session ID, timestamp, and
+  `deny` result
+
+#### Scenario: Tool requires approval and is approved
+
+- **GIVEN** the session has an ACL grant for `shell`
+- **AND** `shell_execute` is in Approval mode for the session's audience
+- **AND** the command pattern is not already approved in `IToolApprovalService`
+- **WHEN** the LLM requests a shell tool call
+- **THEN** `ToolAccessPolicy` returns `RequiresApproval`
+- **AND** `DispatchingToolExecutor` consults `IToolApprovalService`
+- **AND** the pipeline emits a `ToolInteractionRequest` and pauses the task
+- **AND** when the user approves, the tool executes
+- **AND** an audit record is logged with `approved` result
+
+#### Scenario: Tool requires approval and is denied by user
+
+- **GIVEN** the pipeline has emitted an approval prompt
+- **WHEN** the user denies
+- **THEN** the tool result is "Command denied by user"
+- **AND** an audit record is logged with `denied_by_user` result
+
+#### Scenario: Audit records available in diagnostics
+
+- **GIVEN** tool invocations have occurred
+- **WHEN** the operator views diagnostics
+- **THEN** audit records show tool name, invoking session, timestamp, and
+  allow/deny/approval result for each invocation
+
+### Requirement: Shell execution tool
+
+The system SHALL provide a shell execution tool that runs commands as the
+Netclaw process user context. Stdin SHALL be closed (no interactive commands).
+Execution SHALL enforce a configurable timeout (default: 60 seconds). Output
+SHALL be truncated to a configurable limit. Before execution, the shell tool
+SHALL check the hard deny list via `ShellCommandPolicy`. Hard-denied commands
+SHALL be rejected before `ToolPathPolicy` path checks.
+
+#### Scenario: Execute command and return output
+
+- **GIVEN** the `shell` grant is available for the session
+- **WHEN** the agent invokes the shell tool with a command
+- **THEN** the command is executed as the Netclaw process user
+- **AND** stdout and stderr are captured
+- **AND** the combined output is returned to the LLM
+
+#### Scenario: Hard-denied command rejected before execution
+
+- **GIVEN** the agent invokes `shell_execute` with `netclaw daemon stop`
+- **WHEN** `ShellCommandPolicy` evaluates the command
+- **THEN** the command is rejected with "Command blocked by hard deny policy"
+- **AND** the shell process is never started
+
+#### Scenario: Execution timeout enforced
+
+- **GIVEN** a shell command is running
+- **WHEN** the command exceeds the configured timeout (default: 60 seconds)
+- **THEN** the process is terminated
+- **AND** the tool returns a timeout error message to the LLM
+
+#### Scenario: Output truncated to limit
+
+- **GIVEN** a shell command produces output exceeding the configured limit
+- **WHEN** the output is captured
+- **THEN** the output is truncated to the configured character limit
+- **AND** a truncation indicator is appended
+
+#### Scenario: Stdin closed prevents interactive commands
+
+- **GIVEN** the agent invokes the shell tool with a command
+- **WHEN** the process is created
+- **THEN** stdin is closed immediately
+- **AND** commands that require interactive input fail promptly
+
+#### Scenario: Working directory set to project path
+
+- **GIVEN** the session is associated with a registered project
+- **WHEN** the shell tool executes a command
+- **THEN** the working directory is set to the project's registered path
+
+### Requirement: Tool execution context carries a parsed audience
+
+`ToolExecutionContext` SHALL represent the execution audience as a parsed
+`TrustAudience`, not as an unvalidated wire string. The audience SHALL be
+parsed when the context is built, so an unparseable value fails at construction
+rather than at a later tool authorization check. Tool authorization SHALL read
+the parsed audience directly and SHALL NOT re-parse a string or apply a
+parse-failure fallback to `Public`.
+
+#### Scenario: Context built with an unparseable audience fails loud
+
+- **WHEN** a `ToolExecutionContext` is built from an audience value that cannot
+  be parsed
+- **THEN** construction throws an explicit parse error
+- **AND** the failure occurs before any tool runs
+
+#### Scenario: Tool authorization reads the parsed audience
+
+- **GIVEN** a `ToolExecutionContext` carrying a parsed `TrustAudience`
+- **WHEN** `ToolAccessPolicy` evaluates a tool invocation
+- **THEN** it reads the audience as a typed value
+- **AND** it performs no string parsing and applies no `Public` parse-failure
+  fallback
+
+### Requirement: Directory enumeration tool
+
+The system SHALL provide a `file_list` first-party tool that returns a
+single-level listing of a directory's entries, each entry identified by name
+and type (file or directory). `file_list` SHALL be read-only and SHALL NOT
+create, modify, or remove any filesystem entry.
+
+`file_list` SHALL be a profile-managed tool gated by the audience profile
+`AllowedTools` allowlist. Its target directory SHALL be authorized through the
+same scoped read-access policy used by `file_read`, so the directories an
+audience may list are exactly that audience's resolved read roots. A target
+outside the audience's read roots SHALL be denied, and the denial message
+SHALL NOT disclose configured root paths.
+
+#### Scenario: Team session lists a directory within its read roots
+
+- **GIVEN** a session resolved to the `Team` audience with `file_list` granted
+- **WHEN** the agent invokes `file_list` on its session directory
+- **THEN** the tool returns the directory's entries with name and type
+- **AND** no filesystem entry is created, modified, or removed
+
+#### Scenario: Public session cannot list outside its session directory
+
+- **GIVEN** a session resolved to the `Public` audience
+- **WHEN** the agent invokes `file_list` on a path outside the session
+  directory
+- **THEN** the invocation is denied
+- **AND** the denial message does not disclose configured root paths
+
+#### Scenario: file_list denied when not granted to the audience
+
+- **GIVEN** an audience profile whose `AllowedTools` omits `file_list`
+- **WHEN** the agent invokes `file_list`
+- **THEN** the invocation is denied with reason
+  `tool_not_allowed_for_audience_profile`

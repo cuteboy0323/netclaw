@@ -1,0 +1,31 @@
+﻿// -----------------------------------------------------------------------
+// <copyright file="ToolConfig.cs" company="Petabridge, LLC">
+//      Copyright (C) 2026 - 2026 Petabridge, LLC <https://petabridge.com>
+// </copyright>
+// -----------------------------------------------------------------------
+namespace Netclaw.Configuration;
+
+/// <summary>
+/// Shared configuration for first-party tool execution.
+/// </summary>
+public sealed class ToolConfig
+{
+    public ShellExecutionMode? ShellMode { get; set; }
+    public int ShellTimeoutSeconds { get; set; } = 60;
+    public int MaxOutputChars { get; set; } = 32_000;
+
+    /// <summary>
+    /// Maximum per-call timeout in seconds that the LLM can request via <c>_timeout_seconds</c>.
+    /// Values above this ceiling are clamped. Default 600s (10 minutes).
+    /// </summary>
+    public int MaxToolTimeoutSeconds { get; set; } = 600;
+    public ToolAudienceProfiles AudienceProfiles { get; set; } = new();
+    public WebFetchConfig WebFetch { get; set; } = new();
+
+    /// <summary>
+    /// Additional shell command patterns to add to the hard deny list.
+    /// These are verb-chain prefixes that are categorically blocked
+    /// and cannot be approved. Added to the compiled-in defaults.
+    /// </summary>
+    public List<string> HardDenyPatterns { get; set; } = [];
+}

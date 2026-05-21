@@ -1,0 +1,485 @@
+﻿// -----------------------------------------------------------------------
+// <copyright file="ShellCommandPolicy.cs" company="Petabridge, LLC">
+//      Copyright (C) 2026 - 2026 Petabridge, LLC <https://petabridge.com>
+// </copyright>
+// -----------------------------------------------------------------------
+namespace Netclaw.Security;
+
+/// <summary>
+/// Result of evaluating a shell command against the hard deny list.
+/// </summary>
+public sealed record ShellCommandDecision(bool Allowed, string? DenyReason = null, DenyCategory? DenyCategory = null)
+{
+    public static ShellCommandDecision Allow() => new(true);
+
+    public static ShellCommandDecision Deny(string reason, DenyCategory category) => new(false, reason, category);
+}
+
+/// <summary>
+/// Evaluates shell commands against a configurable hard deny list.
+/// Denied commands are categorically blocked and cannot be approved.
+/// Uses structural matching (tokenized verb + subcommand + flags),
+/// not substring matching on the raw command string.
+/// </summary>
+public sealed class ShellCommandPolicy
+{
+    private readonly IReadOnlyList<DenyPattern> _denyPatterns;
+    private readonly IReadOnlyList<RawStringPattern> _rawStringPatterns;
+
+    public ShellCommandPolicy(IEnumerable<string>? additionalDenyPatterns = null)
+        : this(additionalDenyPatterns, overrideRules: null)
+    {
+    }
+
+    /// <summary>
+    /// Constructs the policy with both legacy string-based deny patterns
+    /// (kept for back-compat with <c>toolConfig.HardDenyPatterns</c>) and
+    /// structured operator override rules from <see cref="HardDenyRule"/>.
+    /// Both inputs are additive — shipped defaults
+    /// (<see cref="DefaultDenyPatterns"/>, <see cref="DefaultRawStringPatterns"/>)
+    /// are always present and cannot be removed via either input.
+    /// </summary>
+    public ShellCommandPolicy(
+        IEnumerable<string>? additionalDenyPatterns,
+        IEnumerable<HardDenyRule>? overrideRules)
+    {
+        var structured = new List<DenyPattern>(DefaultDenyPatterns);
+        var raw = new List<RawStringPattern>(DefaultRawStringPatterns);
+
+        if (additionalDenyPatterns is not null)
+        {
+            foreach (var pattern in additionalDenyPatterns)
+            {
+                var parsed = ParseDenyPattern(pattern);
+                if (parsed is not null)
+                    structured.Add(parsed);
+            }
+        }
+
+        if (overrideRules is not null)
+        {
+            foreach (var rule in overrideRules)
+            {
+                rule.Validate();
+                TranslateRule(rule, structured, raw);
+            }
+        }
+
+        _denyPatterns = structured;
+        _rawStringPatterns = raw;
+    }
+
+    private static void TranslateRule(
+        HardDenyRule rule,
+        List<DenyPattern> structured,
+        List<RawStringPattern> raw)
+    {
+        if (!string.IsNullOrWhiteSpace(rule.RawText))
+        {
+            raw.Add(new RawStringPattern(rule.RawText, rule.Reason, rule.Category));
+            return;
+        }
+
+        if (!string.IsNullOrWhiteSpace(rule.VerbPrefix))
+        {
+            structured.Add(new VerbPrefixDenyPattern(rule.VerbPrefix, rule.Reason, rule.Category));
+            return;
+        }
+
+        if (rule.Verb is { Count: > 0 })
+        {
+            // Refined verb-chain match: verb-chain prefix + optional argFlags +
+            // optional firstPath. Falls back to plain VerbChainDenyPattern when
+            // no refinements are present.
+            if (rule.ArgFlags is not { Count: > 0 } && rule.FirstPath is null)
+            {
+                structured.Add(new VerbChainDenyPattern(rule.Verb, rule.Reason, rule.Category));
+                return;
+            }
+
+            structured.Add(new RefinedVerbChainDenyPattern(
+                rule.Verb,
+                rule.ArgFlags,
+                rule.FirstPath,
+                rule.Reason,
+                rule.Category));
+        }
+    }
+
+    /// <summary>
+    /// Evaluates a shell command (possibly compound) against the deny list.
+    /// If any segment of a compound command matches, the entire command is denied.
+    /// Recursively scans bash -c / sh -c inner commands.
+    /// </summary>
+    public ShellCommandDecision Evaluate(string command)
+    {
+        if (string.IsNullOrWhiteSpace(command))
+            return ShellCommandDecision.Allow();
+
+        // Check raw-string patterns first (fork bombs, etc.) before splitting,
+        // since compound-command splitting destroys the original formatting.
+        var rawDecision = EvaluateRawString(command);
+        if (!rawDecision.Allowed)
+            return rawDecision;
+
+        var segments = ShellTokenizer.GetAllCommandSegments(command);
+        foreach (var segment in segments)
+        {
+            var decision = EvaluateSegment(segment);
+            if (!decision.Allowed)
+                return decision;
+        }
+
+        return ShellCommandDecision.Allow();
+    }
+
+    private ShellCommandDecision EvaluateRawString(string command)
+    {
+        foreach (var pattern in _rawStringPatterns)
+        {
+            if (command.Contains(pattern.Pattern, StringComparison.Ordinal))
+                return ShellCommandDecision.Deny(pattern.Reason, pattern.Category);
+        }
+
+        return ShellCommandDecision.Allow();
+    }
+
+    private ShellCommandDecision EvaluateSegment(string segment)
+    {
+        var tokens = ShellTokenizer.Tokenize(segment).ToList();
+        if (tokens.Count == 0)
+            return ShellCommandDecision.Allow();
+
+        foreach (var pattern in _denyPatterns)
+        {
+            if (pattern.Matches(tokens))
+                return ShellCommandDecision.Deny(pattern.Reason, pattern.Category);
+        }
+
+        return ShellCommandDecision.Allow();
+    }
+
+    private static DenyPattern? ParseDenyPattern(string raw)
+    {
+        var tokens = ShellTokenizer.Tokenize(raw).ToList();
+        if (tokens.Count == 0)
+            return null;
+
+        return new VerbChainDenyPattern(tokens, raw, DenyCategory.CustomDeny);
+    }
+
+    // ── Default deny patterns ──
+
+    private static readonly IReadOnlyList<DenyPattern> DefaultDenyPatterns =
+    [
+        // Self-destruction: killing the netclaw daemon
+        new VerbChainDenyPattern(["netclaw", "daemon", "stop"], "Cannot stop the daemon from within a session", DenyCategory.SelfDestructive),
+        new VerbChainDenyPattern(["netclaw", "daemon", "kill"], "Cannot kill the daemon from within a session", DenyCategory.SelfDestructive),
+        new VerbChainDenyPattern(["systemctl", "stop", "netclaw"], "Cannot stop the netclaw service", DenyCategory.SelfDestructive),
+        new VerbChainDenyPattern(["systemctl", "kill", "netclaw"], "Cannot kill the netclaw service", DenyCategory.SelfDestructive),
+
+        // Process killing patterns targeting netclaw
+        new ProcessKillDenyPattern("Cannot kill processes from within a session", DenyCategory.SelfDestructive),
+
+        // Privilege escalation: the agent must never elevate privileges.
+        // If it needs elevated access, the daemon should run as a user with those permissions.
+        new PrivilegeEscalationDenyPattern("Cannot escalate privileges from within a session", DenyCategory.PrivilegeEscalation),
+
+        // System-destructive: rm -rf on root or home
+        new RmRfRootDenyPattern("Cannot remove root or home directories", DenyCategory.SystemDestructive),
+
+        // Filesystem destruction (mkfs, mkfs.ext4, mkfs.xfs, etc.)
+        new VerbPrefixDenyPattern("mkfs", "Cannot create filesystems", DenyCategory.SystemDestructive),
+    ];
+
+    /// <summary>
+    /// Patterns matched against the raw command string before tokenization.
+    /// Used for patterns (like fork bombs) that don't tokenize cleanly.
+    /// </summary>
+    private static readonly IReadOnlyList<RawStringPattern> DefaultRawStringPatterns =
+    [
+        new(":(){ :|:& };:", "Fork bomb detected", DenyCategory.SystemDestructive),
+        new(":(){:|:&};:", "Fork bomb detected", DenyCategory.SystemDestructive),
+    ];
+
+    internal sealed record RawStringPattern(string Pattern, string Reason, DenyCategory Category);
+
+    // ── Pattern types ──
+
+    internal abstract record DenyPattern(string Reason, DenyCategory Category)
+    {
+        public abstract bool Matches(IReadOnlyList<string> tokens);
+    }
+
+    /// <summary>
+    /// Matches when the command starts with the specified verb chain (case-insensitive).
+    /// </summary>
+    internal sealed record VerbChainDenyPattern(
+        IReadOnlyList<string> VerbChain,
+        string Reason,
+        DenyCategory Category) : DenyPattern(Reason, Category)
+    {
+        public override bool Matches(IReadOnlyList<string> tokens)
+        {
+            if (tokens.Count < VerbChain.Count)
+                return false;
+
+            for (var i = 0; i < VerbChain.Count; i++)
+            {
+                var tokenVerb = ShellTokenizer.TrimShellPunctuation(tokens[i]);
+                if (!string.Equals(tokenVerb, VerbChain[i], StringComparison.OrdinalIgnoreCase))
+                    return false;
+            }
+
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Matches when the first token starts with the given prefix (case-insensitive).
+    /// Used for commands like mkfs.ext4, mkfs.xfs, etc.
+    /// </summary>
+    internal sealed record VerbPrefixDenyPattern(
+        string Prefix,
+        string Reason,
+        DenyCategory Category) : DenyPattern(Reason, Category)
+    {
+        public override bool Matches(IReadOnlyList<string> tokens)
+        {
+            if (tokens.Count == 0)
+                return false;
+
+            var verb = ShellTokenizer.TrimShellPunctuation(tokens[0]);
+            return verb.StartsWith(Prefix, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    /// <summary>
+    /// Matches kill/killall/pkill commands. These are categorically denied because
+    /// the agent could target the daemon process or other critical processes.
+    /// </summary>
+    internal sealed record ProcessKillDenyPattern(string Reason, DenyCategory Category)
+        : DenyPattern(Reason, Category)
+    {
+        private static readonly HashSet<string> KillVerbs = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "kill", "killall", "pkill"
+        };
+
+        public override bool Matches(IReadOnlyList<string> tokens)
+        {
+            if (tokens.Count == 0)
+                return false;
+
+            var verb = ShellTokenizer.TrimShellPunctuation(tokens[0]);
+            return KillVerbs.Contains(verb);
+        }
+    }
+
+    /// <summary>
+    /// Matches privilege escalation commands (sudo, su, doas).
+    /// These are categorically denied because the agent should never
+    /// need to elevate privileges beyond the daemon user.
+    /// </summary>
+    internal sealed record PrivilegeEscalationDenyPattern(string Reason, DenyCategory Category)
+        : DenyPattern(Reason, Category)
+    {
+        private static readonly HashSet<string> EscalationVerbs = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "sudo", "su", "doas"
+        };
+
+        public override bool Matches(IReadOnlyList<string> tokens)
+        {
+            if (tokens.Count == 0)
+                return false;
+
+            var verb = ShellTokenizer.TrimShellPunctuation(tokens[0]);
+            return EscalationVerbs.Contains(verb);
+        }
+    }
+
+    /// <summary>
+    /// Matches rm -rf targeting root (/) or home (~/ or $HOME).
+    /// </summary>
+    internal sealed record RmRfRootDenyPattern(string Reason, DenyCategory Category)
+        : DenyPattern(Reason, Category)
+    {
+        public override bool Matches(IReadOnlyList<string> tokens)
+        {
+            if (tokens.Count < 2)
+                return false;
+
+            var verb = ShellTokenizer.TrimShellPunctuation(tokens[0]);
+            if (!string.Equals(verb, "rm", StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            var hasRecursive = false;
+            var hasForce = false;
+            var hasDangerousTarget = false;
+
+            for (var i = 1; i < tokens.Count; i++)
+            {
+                var token = tokens[i];
+
+                // Check for -rf, -fr, --recursive + --force, etc.
+                if (token.StartsWith('-') && !token.StartsWith("--", StringComparison.Ordinal))
+                {
+                    if (token.Contains('r', StringComparison.Ordinal) || token.Contains('R', StringComparison.Ordinal))
+                        hasRecursive = true;
+
+                    if (token.Contains('f', StringComparison.Ordinal))
+                        hasForce = true;
+                }
+                else if (token == "--recursive")
+                {
+                    hasRecursive = true;
+                }
+                else if (token == "--force")
+                {
+                    hasForce = true;
+                }
+
+                // Check for dangerous targets
+                if (IsDangerousRmTarget(token))
+                    hasDangerousTarget = true;
+            }
+
+            return hasRecursive && hasForce && hasDangerousTarget;
+        }
+
+        private static bool IsDangerousRmTarget(string token)
+        {
+            // "/" trimmed becomes "" but the original is clearly root
+            if (token is "/" or "//")
+                return true;
+
+            var trimmed = token.TrimEnd('/', '\\');
+            return trimmed is "~" or "$HOME" or "${HOME}"
+                || string.Equals(trimmed, Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                    StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    /// <summary>
+    /// Verb-chain match with optional argFlags and firstPath refinements.
+    /// Used when an operator override rule combines a structured verb match
+    /// with additional constraints (e.g. "deny rm -rf when targeting root").
+    /// </summary>
+    internal sealed record RefinedVerbChainDenyPattern(
+        IReadOnlyList<string> VerbChain,
+        IReadOnlyList<string>? ArgFlags,
+        PathConstraint? FirstPath,
+        string Reason,
+        DenyCategory Category) : DenyPattern(Reason, Category)
+    {
+        public override bool Matches(IReadOnlyList<string> tokens)
+        {
+            if (tokens.Count < VerbChain.Count)
+                return false;
+
+            for (var i = 0; i < VerbChain.Count; i++)
+            {
+                var tokenVerb = ShellTokenizer.TrimShellPunctuation(tokens[i]);
+                if (!string.Equals(tokenVerb, VerbChain[i], StringComparison.OrdinalIgnoreCase))
+                    return false;
+            }
+
+            if (ArgFlags is { Count: > 0 } && !AnyFlagPresent(tokens, ArgFlags))
+                return false;
+
+            if (FirstPath is not null && !FirstNonFlagMatchesConstraint(tokens, VerbChain.Count, FirstPath))
+                return false;
+
+            return true;
+        }
+
+        private static bool AnyFlagPresent(IReadOnlyList<string> tokens, IReadOnlyList<string> requiredFlags)
+        {
+            // The flag is "present" if it appears as a standalone token OR if a
+            // short combined flag token contains all requested short flag chars
+            // (e.g. argFlag '-rf' matches token '-rfv').
+            foreach (var required in requiredFlags)
+            {
+                if (TokensContainFlag(tokens, required))
+                    return true;
+            }
+
+            return false;
+        }
+
+        private static bool TokensContainFlag(IReadOnlyList<string> tokens, string required)
+        {
+            for (var i = 0; i < tokens.Count; i++)
+            {
+                var token = tokens[i];
+                if (string.Equals(token, required, StringComparison.OrdinalIgnoreCase))
+                    return true;
+
+                // Combined short flags: '-rf' present if any combined token
+                // starts with '-' (single dash) and contains every short char.
+                if (required.Length >= 2 && required[0] == '-' && required[1] != '-'
+                    && token.Length >= 2 && token[0] == '-' && token[1] != '-')
+                {
+                    var requiredChars = required[1..];
+                    var tokenChars = token[1..];
+                    var allPresent = true;
+                    foreach (var c in requiredChars)
+                    {
+                        if (!tokenChars.Contains(c, StringComparison.Ordinal))
+                        {
+                            allPresent = false;
+                            break;
+                        }
+                    }
+
+                    if (allPresent)
+                        return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool FirstNonFlagMatchesConstraint(
+            IReadOnlyList<string> tokens,
+            int verbChainCount,
+            PathConstraint constraint)
+        {
+            if (constraint.OneOf is not { Count: > 0 })
+                return false;
+
+            // Skip past the verb-chain tokens already consumed by the
+            // prefix match in Matches(), then over any flag tokens; the
+            // first remaining positional argument is the candidate path.
+            // A bug landed when this was a static helper that assumed a
+            // single-token verb chain — multi-token chains like
+            // `git push` would treat `push` as the candidate path and
+            // silently miss firstPath deny rules.
+            for (var i = verbChainCount; i < tokens.Count; i++)
+            {
+                var token = tokens[i];
+                if (token.StartsWith('-'))
+                    continue;
+
+                var normalized = NormalizePathToken(token);
+                foreach (var candidate in constraint.OneOf)
+                {
+                    var normalizedCandidate = NormalizePathToken(candidate);
+                    if (string.Equals(normalized, normalizedCandidate, StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+
+                // First non-flag positional arg checked; further args don't
+                // satisfy "first path" semantics.
+                return false;
+            }
+
+            return false;
+        }
+
+        private static string NormalizePathToken(string token)
+            => PathUtility.ExpandHome(token).TrimEnd('/', '\\');
+    }
+
+}

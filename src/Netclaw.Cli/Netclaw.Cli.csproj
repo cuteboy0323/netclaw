@@ -1,0 +1,38 @@
+<!-- Transitional: Web SDK retained for Termina hosting route wiring. -->
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>netclaw</AssemblyName>
+    <OutputType>Exe</OutputType>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Netclaw.Cli.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="JsonSchema.Net" />
+    <PackageReference Include="ModelContextProtocol.Core" />
+    <PackageReference Include="Netclaw.SkillClient" />
+    <PackageReference Include="Termina" />
+    <PackageReference Include="Microsoft.AspNetCore.SignalR.Client" />
+  </ItemGroup>
+
+<ItemGroup>
+    <ProjectReference Include="..\Netclaw.Actors\Netclaw.Actors.csproj" />
+    <ProjectReference Include="..\Netclaw.Configuration\Netclaw.Configuration.csproj" />
+    <ProjectReference Include="..\Netclaw.Channels\Netclaw.Channels.csproj" />
+    <ProjectReference Include="..\Netclaw.Channels.Slack\Netclaw.Channels.Slack.csproj" />
+    <ProjectReference Include="..\Netclaw.Providers\Netclaw.Providers.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="Resources\identity\*.md" />
+  </ItemGroup>
+
+</Project>

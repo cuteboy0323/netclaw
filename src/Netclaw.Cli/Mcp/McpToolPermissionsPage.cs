@@ -1,0 +1,453 @@
+﻿// -----------------------------------------------------------------------
+// <copyright file="McpToolPermissionsPage.cs" company="Petabridge, LLC">
+//      Copyright (C) 2026 - 2026 Petabridge, LLC <https://petabridge.com>
+// </copyright>
+// -----------------------------------------------------------------------
+using Netclaw.Configuration;
+using Netclaw.Tools;
+using R3;
+using Termina.Extensions;
+using Termina.Input;
+using Termina.Layout;
+using Termina.Reactive;
+using Termina.Rendering;
+using Termina.Terminal;
+
+namespace Netclaw.Cli.Mcp;
+
+public sealed class McpToolPermissionsPage : ReactivePage<McpToolPermissionsViewModel>
+{
+    private SelectionListNode<string>? _serverList;
+    private DynamicLayoutNode? _contentNode;
+    private DynamicLayoutNode? _footerNode;
+    private readonly CompositeDisposable _stepSubs = [];
+    private int _gridCursor;
+    private bool _confirmingSave;
+
+    private const int AudienceRow = 0;
+    private const int ServerEnabledRow = 1;
+    private const int ServerDefaultRow = 2;
+    private const int FirstToolRow = 3;
+
+    private int TotalRows => FirstToolRow + ViewModel.DiscoveredTools.Count;
+
+    protected override void OnBound()
+    {
+        base.OnBound();
+        ViewModel.Input.OfType<IInputEvent, KeyPressed>()
+            .Subscribe(HandleKeyPress)
+            .DisposeWith(Subscriptions);
+    }
+
+    public override ILayoutNode BuildLayout()
+    {
+        return Layouts.Vertical()
+            .WithChild(BuildHeader())
+            .WithChild(BuildContent())
+            .WithChild(BuildFooter());
+    }
+
+    private static LayoutNode BuildHeader()
+    {
+        return new PanelNode()
+            .WithBorder(BorderStyle.Rounded)
+            .WithBorderColor(Color.Cyan)
+            .WithContent(new TextNode("MCP Permissions")
+                .WithForeground(Color.White)
+                .Bold());
+    }
+
+    private LayoutNode BuildContent()
+    {
+        _contentNode = new DynamicLayoutNode(() =>
+        {
+            _serverList = null;
+            _stepSubs.Clear();
+
+            return ViewModel.CurrentState.Value switch
+            {
+                ToolPermissionsState.Loading => BuildLoading(),
+                ToolPermissionsState.ServerList => BuildServerList(),
+                ToolPermissionsState.ToolGrid => BuildToolGrid(),
+                ToolPermissionsState.Saving => BuildLoading(),
+                _ => Layouts.Empty()
+            };
+        });
+
+        ViewModel.StateVersion
+            .Subscribe(_ => _contentNode.Invalidate())
+            .DisposeWith(Subscriptions);
+
+        return _contentNode;
+    }
+
+    private ILayoutNode BuildLoading()
+    {
+        var msg = string.IsNullOrEmpty(ViewModel.StatusMessage.Value)
+            ? "Loading..."
+            : ViewModel.StatusMessage.Value;
+
+        return new TextNode(msg).WithForeground(Color.BrightBlack);
+    }
+
+    private ILayoutNode BuildServerList()
+    {
+        if (ViewModel.Servers.Count == 0)
+            return new TextNode("No MCP servers connected.").WithForeground(Color.BrightBlack);
+
+        var items = ViewModel.Servers
+            .Select(s => $"{s.Name}  ({s.Status}, {s.ToolCount} tools)")
+            .ToList();
+
+        _serverList = Layouts.SelectionList(items)
+            .WithMode(SelectionMode.Single)
+            .WithHighlightColors(Color.Black, Color.Cyan);
+        _serverList.OnFocused();
+
+        _serverList.SelectionConfirmed
+            .Subscribe(selected =>
+            {
+                if (selected.Count > 0)
+                {
+                    var serverName = new McpServerName(selected[0].Split("  (", 2)[0].Trim());
+                    ViewModel.SelectServer(serverName);
+                }
+            })
+            .DisposeWith(_stepSubs);
+
+        return Layouts.Vertical()
+            .WithChild(new TextNode("Select a server:").WithForeground(Color.White))
+            .WithChild(_serverList);
+    }
+
+    private ILayoutNode BuildToolGrid()
+    {
+        var server = ViewModel.SelectedServer ?? "?";
+        var audienceLabel = ViewModel.SelectedAudience.ToWireValue();
+        var serverAllowed = ViewModel.IsServerAllowedForSelectedAudience();
+        var serverDefault = ViewModel.GetServerDefault();
+        var tools = ViewModel.DiscoveredTools;
+
+        var maxRow = TotalRows - 1;
+        if (_gridCursor > maxRow) _gridCursor = maxRow;
+        if (_gridCursor < 0) _gridCursor = 0;
+
+        var layout = Layouts.Vertical()
+            .WithChild(new TextNode($"  Server: {server}").WithForeground(Color.White).Bold());
+
+        // Row 0: Audience selector
+        var audPrefix = _gridCursor == AudienceRow ? " ▶ " : "   ";
+        var audText = $"{audPrefix}Audience: [◀ {audienceLabel,-8} ▶]";
+        var audNode = new TextNode(audText);
+        audNode = _gridCursor == AudienceRow
+            ? audNode.WithForeground(Color.Cyan).Bold()
+            : audNode.WithForeground(Color.White);
+        layout = layout.WithChild(audNode);
+
+        layout = layout.WithSpacing(1);
+
+        // Row 1: Server enabled
+        var enPrefix = _gridCursor == ServerEnabledRow ? " ▶ " : "   ";
+        var accessMarker = serverAllowed ? "✓" : " ";
+        var enText = $"{enPrefix}[{accessMarker}] Server enabled for {audienceLabel}";
+        var enNode = new TextNode(enText);
+        enNode = _gridCursor == ServerEnabledRow
+            ? enNode.WithForeground(Color.Cyan).Bold()
+            : enNode.WithForeground(serverAllowed ? Color.White : Color.Yellow);
+        layout = layout.WithChild(enNode);
+
+        // Row 2: Server default
+        var sdPrefix = _gridCursor == ServerDefaultRow ? " ▶ " : "   ";
+        var sdText = $"{sdPrefix}Server default: [{serverDefault}]";
+        var sdNode = new TextNode(sdText);
+        sdNode = _gridCursor == ServerDefaultRow
+            ? sdNode.WithForeground(Color.Cyan).Bold()
+            : sdNode.WithForeground(ColorForMode(serverDefault));
+        layout = layout.WithChild(sdNode);
+
+        layout = layout.WithSpacing(1);
+
+        // Tool rows
+        var maxToolNameLen = tools.Count > 0 ? tools.Max(t => t.Length) : 0;
+
+        for (var i = 0; i < tools.Count; i++)
+        {
+            var rowIndex = FirstToolRow + i;
+            var isFocused = _gridCursor == rowIndex;
+            var tool = tools[i];
+            var toolName = new ToolName(tool);
+            var granted = serverAllowed && ViewModel.IsToolGranted(toolName);
+            var prefix = isFocused ? " ▶ " : "   ";
+            var marker = granted ? "✓" : " ";
+            var paddedName = tool.PadRight(maxToolNameLen);
+            var (effectiveMode, inherited) = ViewModel.GetEffectiveMode(toolName);
+            var modeBadge = $"[{effectiveMode}]";
+            var inheritSuffix = inherited ? "(def)" : "(override)";
+            var line = $"{prefix}[{marker}] {paddedName}  {modeBadge,-12} {inheritSuffix}";
+
+            var node = new TextNode(line);
+            if (!serverAllowed)
+                node = node.WithForeground(Color.BrightBlack);
+            else if (isFocused)
+                node = node.WithForeground(Color.Cyan).Bold();
+            else if (granted)
+                node = node.WithForeground(Color.White);
+            else
+                node = node.WithForeground(Color.BrightBlack);
+            layout = layout.WithChild(node);
+        }
+
+        return layout;
+    }
+
+    private static Color ColorForMode(ToolApprovalMode mode) => mode switch
+    {
+        ToolApprovalMode.Approval => Color.Yellow,
+        ToolApprovalMode.Deny => Color.Red,
+        _ => Color.White
+    };
+
+    private LayoutNode BuildFooter()
+    {
+        _footerNode = new DynamicLayoutNode(() =>
+        {
+            if (_confirmingSave)
+            {
+                return new TextNode("Save changes?  [Y] Yes  [N] No  [Esc] Cancel")
+                    .WithForeground(Color.Yellow).Bold();
+            }
+
+            var hints = ViewModel.CurrentState.Value switch
+            {
+                ToolPermissionsState.ServerList => "[Enter] Select  [Esc] Quit  [Ctrl+Q] Quit",
+                ToolPermissionsState.ToolGrid =>
+                    "[↑/↓] Navigate  [←/→] Change  [Space] Toggle  [A] All  [Enter] Done  [Esc] Back",
+                _ => ""
+            };
+
+            if (ViewModel.CurrentState.Value == ToolPermissionsState.ToolGrid)
+            {
+                var statusText = ViewModel.StatusMessage.Value;
+                var hasStatus = !string.IsNullOrEmpty(statusText);
+
+                if (ViewModel.HasSaveError)
+                {
+                    return Layouts.Horizontal()
+                        .WithChild(new TextNode(hints).WithForeground(Color.BrightBlack))
+                        .WithChild(new TextNode($"  {statusText}").WithForeground(Color.Red));
+                }
+
+                if (ViewModel.HasUnsavedChanges)
+                {
+                    return Layouts.Horizontal()
+                        .WithChild(new TextNode(hints).WithForeground(Color.BrightBlack))
+                        .WithChild(new TextNode("  *unsaved*").WithForeground(Color.Yellow));
+                }
+
+                if (hasStatus)
+                {
+                    return Layouts.Horizontal()
+                        .WithChild(new TextNode(hints).WithForeground(Color.BrightBlack))
+                        .WithChild(new TextNode($"  {statusText}").WithForeground(Color.Green));
+                }
+            }
+
+            return new TextNode(hints).WithForeground(Color.BrightBlack);
+        });
+
+        ViewModel.StateVersion
+            .Subscribe(_ => _footerNode.Invalidate())
+            .DisposeWith(Subscriptions);
+
+        return _footerNode;
+    }
+
+    private void HandleKeyPress(KeyPressed key)
+    {
+        var keyInfo = key.KeyInfo;
+
+        // Ctrl+Q always quits
+        if (keyInfo.Key == ConsoleKey.Q && keyInfo.Modifiers.HasFlag(ConsoleModifiers.Control))
+        {
+            ViewModel.RequestQuit();
+            return;
+        }
+
+        // Handle save confirmation dialog
+        if (_confirmingSave)
+        {
+            HandleConfirmation(keyInfo);
+            return;
+        }
+
+        if (keyInfo.Key == ConsoleKey.Escape)
+        {
+            if (ViewModel.CurrentState.Value == ToolPermissionsState.ServerList)
+            {
+                ViewModel.RequestQuit();
+                return;
+            }
+
+            _gridCursor = 0;
+            ViewModel.GoBack();
+            return;
+        }
+
+        if (ViewModel.CurrentState.Value == ToolPermissionsState.ToolGrid)
+        {
+            switch (keyInfo.Key)
+            {
+                case ConsoleKey.UpArrow:
+                    if (_gridCursor > 0) _gridCursor--;
+                    InvalidateAndRedraw();
+                    return;
+
+                case ConsoleKey.DownArrow:
+                    if (_gridCursor < TotalRows - 1) _gridCursor++;
+                    InvalidateAndRedraw();
+                    return;
+
+                case ConsoleKey.RightArrow:
+                    HandleRightArrow();
+                    return;
+
+                case ConsoleKey.LeftArrow:
+                    HandleLeftArrow();
+                    return;
+
+                case ConsoleKey.Spacebar:
+                    HandleToggle();
+                    return;
+
+                case ConsoleKey.Enter:
+                    HandleDone();
+                    return;
+
+                case ConsoleKey.A:
+                    if (ViewModel.IsServerAllowedForSelectedAudience())
+                        ViewModel.ToggleAll();
+                    return;
+
+                case ConsoleKey.E:
+                    ViewModel.ToggleServerAccess();
+                    return;
+
+                case ConsoleKey.M:
+                    ViewModel.CycleServerDefault();
+                    return;
+
+                case ConsoleKey.P:
+                    if (ViewModel.IsServerAllowedForSelectedAudience()
+                        && ViewModel.DiscoveredTools.Count > 0
+                        && _gridCursor >= FirstToolRow)
+                        ViewModel.CycleToolOverride(new ToolName(ViewModel.DiscoveredTools[_gridCursor - FirstToolRow]));
+                    return;
+            }
+
+            return;
+        }
+
+        // Server list — route to SelectionListNode
+        if (_serverList is not null)
+        {
+            _serverList.HandleInput(keyInfo);
+            ViewModel.RequestRedraw();
+        }
+    }
+
+    private void HandleRightArrow() => DispatchGridAction(
+        ViewModel.CycleAudience,
+        ViewModel.ToggleServerAccess,
+        ViewModel.CycleServerDefault,
+        idx => ViewModel.CycleToolOverride(new ToolName(ViewModel.DiscoveredTools[idx])));
+
+    private void HandleLeftArrow() => DispatchGridAction(
+        ViewModel.CycleAudienceBack,
+        ViewModel.ToggleServerAccess,
+        ViewModel.CycleServerDefaultBack,
+        idx => ViewModel.CycleToolOverrideBack(new ToolName(ViewModel.DiscoveredTools[idx])));
+
+    private void HandleToggle() => DispatchGridAction(
+        ViewModel.CycleAudience,
+        ViewModel.ToggleServerAccess,
+        ViewModel.CycleServerDefault,
+        idx => ViewModel.ToggleTool(new ToolName(ViewModel.DiscoveredTools[idx])));
+
+    private void DispatchGridAction(
+        Action audienceAction,
+        Action serverEnabledAction,
+        Action serverDefaultAction,
+        Action<int> toolAction)
+    {
+        switch (_gridCursor)
+        {
+            case AudienceRow:
+                audienceAction();
+                break;
+            case ServerEnabledRow:
+                serverEnabledAction();
+                break;
+            case ServerDefaultRow:
+                serverDefaultAction();
+                break;
+            default:
+                if (_gridCursor >= FirstToolRow
+                    && ViewModel.IsServerAllowedForSelectedAudience()
+                    && ViewModel.DiscoveredTools.Count > 0)
+                {
+                    toolAction(_gridCursor - FirstToolRow);
+                }
+                break;
+        }
+    }
+
+    private void HandleDone()
+    {
+        if (ViewModel.HasUnsavedChanges)
+        {
+            _confirmingSave = true;
+            InvalidateAndRedraw();
+        }
+        else
+        {
+            _gridCursor = 0;
+            ViewModel.GoBack();
+        }
+    }
+
+    private void HandleConfirmation(ConsoleKeyInfo keyInfo)
+    {
+        switch (keyInfo.Key)
+        {
+            case ConsoleKey.Y:
+                _confirmingSave = false;
+                if (!ViewModel.Save())
+                {
+                    InvalidateAndRedraw();
+                    return;
+                }
+                _gridCursor = 0;
+                ViewModel.GoBack();
+                break;
+
+            case ConsoleKey.N:
+                _confirmingSave = false;
+                _gridCursor = 0;
+                ViewModel.DiscardChanges();
+                ViewModel.GoBack();
+                break;
+
+            case ConsoleKey.Escape:
+                _confirmingSave = false;
+                InvalidateAndRedraw();
+                break;
+        }
+    }
+
+    private void InvalidateAndRedraw()
+    {
+        _contentNode?.Invalidate();
+        _footerNode?.Invalidate();
+        ViewModel.RequestRedraw();
+    }
+}

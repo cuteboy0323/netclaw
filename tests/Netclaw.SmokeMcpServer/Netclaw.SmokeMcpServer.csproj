@@ -1,0 +1,33 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <!--
+    Deterministic test MCP server used by the native smoke harness
+    (tests/smoke/scenarios/mcp-setup.sh) and by xUnit MCP smoke tests.
+
+    Default (stdio) mode exposes three fully-deterministic tools (add, echo,
+    record-tasks) so a scenario can assert on the tool RESULT even when the
+    surrounding LLM prose is non-deterministic.
+
+    HTTP mode adds a `last_auth_header` tool that returns whatever
+    Authorization header the current request arrived with. That is the only
+    reliable way to validate that `netclaw mcp add` correctly attaches the
+    configured header to outbound HTTP MCP traffic — see
+    Netclaw.Configuration.McpServerEntry.Headers and
+    McpClientManager.CreateTransport. NOT shipped to users.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>Netclaw.SmokeMcpServer</AssemblyName>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+    <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="ModelContextProtocol.Core" />
+    <PackageReference Include="ModelContextProtocol.AspNetCore" />
+  </ItemGroup>
+
+</Project>
