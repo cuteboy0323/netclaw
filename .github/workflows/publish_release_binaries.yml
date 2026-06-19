@@ -18,7 +18,7 @@ jobs:
     timeout-minutes: 5
     steps:
     - name: Checkout
-      uses: actions/checkout@v6
+      uses: actions/checkout@v7
       with:
         lfs: true
         fetch-depth: 0
@@ -90,7 +90,7 @@ jobs:
             archive_ext: tar.gz
     steps:
     - name: Checkout
-      uses: actions/checkout@v6
+      uses: actions/checkout@v7
       with:
         lfs: true
         fetch-depth: 0
@@ -228,7 +228,7 @@ jobs:
       packages: write
     steps:
     - name: Checkout
-      uses: actions/checkout@v6
+      uses: actions/checkout@v7
       with:
         lfs: true
         fetch-depth: 0
@@ -332,7 +332,7 @@ jobs:
     timeout-minutes: 10
     steps:
     - name: Checkout
-      uses: actions/checkout@v6
+      uses: actions/checkout@v7
       with:
         lfs: true
         fetch-depth: 0
